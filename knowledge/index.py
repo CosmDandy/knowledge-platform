@@ -35,13 +35,13 @@ CREATE INDEX IF NOT EXISTS edges_src ON edges(src, kind);
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst_id, kind);
 CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-  note_id UNINDEXED, heading UNINDEXED, title, aliases, body,
+  note_id UNINDEXED, heading, title, aliases, body,
   tokenize = "unicode61 remove_diacritics 2 tokenchars '.-_'"
 );
 """
 
 # Bump when what is stored per note changes: the next sync then rebuilds the index from the files.
-FORMAT = 4
+FORMAT = 5
 SKIP_DIRS = {"node_modules"}
 WIKILINK = re.compile(r"\[\[([^\]\|#]+)(?:#[^\]\|]*)?(?:\|[^\]]*)?\]\]")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -122,6 +122,13 @@ def scrub(text: str) -> str:
     return "\n".join(out)
 
 
+def push_heading(stack, level, title):
+    while stack and stack[-1][0] >= level:
+        stack.pop()
+    stack.append((level, title))
+    return " > ".join(t for _, t in stack)
+
+
 def chunk(body: str) -> list[tuple[str, str]]:
     """Split by heading, then by paragraph to CHUNK_MAX. Returns (heading path, text)."""
     chunks, stack, buf = [], [], []
@@ -129,9 +136,11 @@ def chunk(body: str) -> list[tuple[str, str]]:
     def flush():
         text = "\n".join(buf).strip()
         buf.clear()
-        if not re.search(r"\w", text):  # empty, or only separators such as ***: nothing to find
-            return
         head = " > ".join(h for _, h in stack)
+        if not re.search(r"\w", text):
+            if stack and stack[-1][0] > 1:
+                chunks.append((head, ""))
+            return
         cur = ""
         for para in re.split(r"\n\s*\n", text):
             if cur and len(cur) + len(para) > CHUNK_MAX:
@@ -149,9 +158,7 @@ def chunk(body: str) -> list[tuple[str, str]]:
         if m:
             flush()
             level = len(m.group(1))
-            while stack and stack[-1][0] >= level:
-                stack.pop()
-            stack.append((level, m.group(2)))
+            push_heading(stack, level, m.group(2))
         else:
             buf.append(line)
     flush()
@@ -231,7 +238,9 @@ def sync(root: str | Path, db_path: str | Path, full: bool = False, include: lis
     stored = con.execute("SELECT v FROM state WHERE k='format'").fetchone()
     full = full or stored is None or stored[0] != str(FORMAT)  # an old index layout is rebuilt, not patched
     if full:
-        con.executescript("DELETE FROM notes; DELETE FROM edges; DELETE FROM fts; DELETE FROM vec;")
+        # CREATE IF NOT EXISTS cannot change which FTS columns are indexed.
+        con.executescript("BEGIN IMMEDIATE; DROP TABLE fts;" + SCHEMA
+                          + "DELETE FROM notes; DELETE FROM edges; DELETE FROM vec;")
     if embedder:
         model = con.execute("SELECT v FROM state WHERE k='embed_model'").fetchone()
         if model is None or model[0] != embedder.model_name:  # vectors of another model are not comparable

@@ -9,7 +9,8 @@ Notes written into the vault are in Russian.
 - `knowledge/index.py` parser, chunks, SQLite FTS5 + link graph, incremental `sync`, `FORMAT` version.
 - `knowledge/embeddings.py` e5-small vectors (fastembed/ONNX) stored as BLOBs in the index, numpy brute force. OFF by default (`KNOWLEDGE_SEMANTIC=on`, image built with `KNOWLEDGE_SEMANTIC_BUILD=1`); measured: MRR 0.28 keyword vs 0.40 hybrid on 20 self-labelled queries, ~800 MB RAM, 24 min to embed 3410 chunks on 6 VM cores.
 - `knowledge/query.py` read-only queries (`search` = BM25 + vectors fused by RRF, `read`, `related`, `status`).
-- `knowledge/proposals.py` the only write path: topic branch + one PR per topic through the GitHub REST API.
+- `knowledge/sections.py` scoped Markdown targets and pilot insertion; `knowledge/drafts.py` durable `/data/drafts.db` queue.
+- `knowledge/delivery.py` the background write path: one commit per frozen batch, topic branch and review through `knowledge/proposals.py` (shared validation and GitHub REST).
 - `knowledge/server.py` MCP over streamable HTTP; background reindex and branch cleanup.
 - `tests/` unittest; `Dockerfile`, `compose.yaml`; `secrets.sops.yaml` (encrypted, never decrypt into a file).
 - `docs/agent-instructions.md` the block agents get; `docs/current-state.md` what was verified about the vault.
@@ -34,8 +35,8 @@ The container serves `http://100.64.0.1:7234/mcp` on the tailnet. Only `01 Ар�
 - No credentials in notes or logs. Passwords live in sops; a note says where, not what.
 - Branch names are ASCII only. Commits are conventional (`feat:`, `fix:`, `chore:` ...); gitleaks runs on commit.
 - Test fixtures that look like credentials are built in code (`"token: " + "z" * 12`), not written literally.
-- Do not call `propose_*` against the live server to "try something": it opens a real PR in the owner's repo.
-  Use the fake GitHub in `tests/test_proposals.py`.
+- Do not call `propose_*` against the live server to "try something": it queues a real PR in the owner's repo.
+  Use the in-process fake GitHub or stdio fixtures in `tests/test_delivery.py` and `tests/test_mcp_drafts.py`.
 
 ## Memory migration
 

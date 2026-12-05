@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 
 from . import embeddings
-from .index import HEADING, parent_cycles
+from .index import HEADING, parent_cycles, push_heading
 
 
 def open_ro(db_path: str | Path) -> sqlite3.Connection:
@@ -72,9 +72,9 @@ def _keyword_hits(con: sqlite3.Connection, terms: list[str], scope: tuple[str, l
         match = _match(terms, op)
         rows = con.execute(
             f"SELECT f.rowid AS chunk, {_HIT_COLUMNS}, "
-            "bm25(fts, 0, 0, 5.0, 3.0, 1.0) AS score "
+            "bm25(fts, 0, 2.0, 5.0, 3.0, 1.0) AS score "
             "FROM fts f JOIN notes n ON n.id = f.note_id "
-            "WHERE fts MATCH ?" + scope[0] + " ORDER BY score LIMIT ?",
+            "WHERE fts MATCH ?" + scope[0] + " ORDER BY score, f.note_id, f.rowid LIMIT ?",
             (match, *scope[1], CANDIDATES),
         ).fetchall()
         if rows:
@@ -238,12 +238,14 @@ def read_note(con: sqlite3.Connection, path: str, heading: str | None = None) ->
 
 def _section(text: str, heading: str) -> str | None:
     lines, out, level, in_code = text.split("\n"), [], None, False
+    stack, name = [], heading.strip().casefold()
     for line in lines:
         if line.lstrip().startswith("```"):
             in_code = not in_code
         m = None if in_code else HEADING.match(line)
+        path = push_heading(stack, len(m[1]), m[2]) if m else None
         if level is None:
-            if m and m.group(2).strip().lower() == heading.strip().lower():
+            if m and name in (m[2].casefold(), path.casefold()):
                 level, out = len(m.group(1)), [line]
         elif m and len(m.group(1)) <= level:
             break

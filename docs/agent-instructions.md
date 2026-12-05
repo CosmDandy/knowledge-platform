@@ -1,30 +1,10 @@
-# Block for agents' CLAUDE.md
+# Knowledge instructions for agents
 
-Paste into the user-level `CLAUDE.md` of every machine and container where the `knowledge` MCP server is connected. Written for the model, so in English; the notes themselves are in Russian (assumption: the vault is Russian and the owner reads this memory).
+Search the vault before guessing. Use an exact object name and scope to the project when known. Read the best hit. Write note content in Russian.
 
-```markdown
-## Knowledge base (MCP server `knowledge`)
+Before finishing, ask: would someone make a wrong decision because a durable fact about a specific object is missing or stale? If not, write nothing. Repeated diagnostics are not knowledge. Never copy a Git/IaC inventory, store credentials or append a work log.
 
-This is your memory for facts about infrastructure, projects and decisions. Use it instead
-of the local auto-memory files.
-
-- Before answering or changing anything non-trivial, `search` (exact names work best:
-  hostnames, services, versions; it matches words, not meaning;
-  `parent="<project hub>"` limits it to one project), then `read` the best hits. A hit with `agent_memory: true`
-  is your own memory; the rest are the owner's notes: trust them, do not rewrite them
-  without a reason.
-- Write only what you verified, and say in the text how and when you checked it. Never write
-  passwords, tokens or keys: they live in sops, say where they are, not what they are.
-  Contacts, access paths and known vulnerabilities are fine.
-- New fact: `propose_note`, one note per entity or decision, written in Russian. The server
-  builds the frontmatter from the owner's template and adds the `# <title>` heading, so send
-  only the text. Set `parent` to the hub note the topic belongs under (for project memory,
-  the project name, e.g. "code-kvt") and `links` to related notes; both are plain names and
-  may point at notes that do not exist yet. A title cannot contain `: / \ # ^ [ ] | ? * < >`:
-  write "code-kvt — инфраструктура", not "code-kvt: инфраструктура".
-- Existing note: `propose_edit` with the complete new body and no frontmatter.
-- One `topic` per piece of work, reused on every call, so everything lands in one pull request.
-- A proposal is not saved until the owner merges the PR. Tell the owner the PR link and do
-  not describe the change as done.
-- Tags are managed by the server: notes you create get `agent-memory`; never add or remove tags.
-```
+1. Write only when discovery shows the draft contract (`propose_edit` accepts `expected_revision`). Use `status` for registered project/kind pairs. Resolve with `resolve_target(project, kind, object_name)` for the code-kvt VM pilot; for another known section use `resolve_target(path, heading, topic)` with the path from search and the exact heading. Never guess a target or send a whole-note replacement.
+2. Compare the returned effective prose, which can include a review or a local draft, with the fact you verified. For a real correction, call `propose_edit` with the returned `target` fields, `revision` as `expected_revision` and section-only replacement prose. A missing pilot child is eligible only for a separately verified first durable fact: supply its nonempty prose and `verified_fact=true`. No standalone VM notes or guessed/missing targets. On conflict, resolve again; do not retry against an unread revision.
+3. For a genuinely new note, use `propose_note` without frontmatter. Reuse the same review topic for related edits and notes. Do not write a second note for a fact that belongs in an existing section.
+4. Report `staged` as durable and queued, not as a PR. `unchanged` schedules nothing; `withdrawn` cancels an unfrozen draft; `conflict` and `disabled` made no changes. `status` lists pending changes and delivery problems; `list_proposals` shows open PRs, not merges. Search reads the vault, not drafts or review content. Do not bypass the queue if discovery or staging is unavailable.

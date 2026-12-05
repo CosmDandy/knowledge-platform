@@ -2,6 +2,7 @@
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -53,6 +54,24 @@ class KP(unittest.TestCase):
 
     def test_secret_never_indexed(self):
         self.assertEqual(query.search(self.con, "hunter2hunter2")["results"], [])
+
+    def test_heading_only_lookup_after_fts_schema_upgrade(self):
+        write(self.root, "A/Virtual machines.md", "# Machines\n## vm-z01\nRuns the backups.\n")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript("DROP TABLE fts;" + index.SCHEMA.replace("heading, title", "heading UNINDEXED, title"))
+            db.execute("UPDATE state SET v='4' WHERE k='format'")
+        index.sync(self.root, self.db)
+        hits = query.search(self.con, "vm-z01")["results"]
+        self.assertEqual([(h["path"], h["heading"]) for h in hits], [("A/Virtual machines.md", "Machines > vm-z01")])
+
+    def test_search_heading_round_trips_even_without_prose(self):
+        write(self.root, "A/Virtual machines.md", "# Machines\n## vm-z01\n## vm-z02\nHas disks.\n")
+        index.sync(self.root, self.db)
+        for name in ("vm-z01", "vm-z02"):
+            hit, = query.search(self.con, name)["results"]
+            self.assertEqual(hit["heading"], "Machines > " + name)
+            note = query.read_note(self.con, hit["path"], hit["heading"])
+            self.assertTrue(note["text"].startswith("## " + name))
 
     def test_graph_multi_parent_backlinks_unresolved(self):
         rel = query.related(self.con, "A/Traefik.md")

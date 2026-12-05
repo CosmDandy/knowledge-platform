@@ -1,15 +1,11 @@
-"""Write path: new notes go to one branch and one pull request per topic. The vault is never touched.
-
-Everything goes through the GitHub REST API, so there is no local clone, no lock and no rebase:
-two agents on the same topic both end up adding commits to the same branch and PR.
-"""
+"""Shared proposal validation and GitHub REST operations for the draft worker."""
 from __future__ import annotations
 
-import base64
 import datetime
 import hashlib
 import json
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,7 +14,11 @@ from .index import SECRET_LINE
 
 FORBIDDEN_TITLE = re.compile(r'[\\/:*?"<>|#^\[\]\n\r\t]')
 MAX_BODY = 200_000
-LEADING_FRONTMATTER = re.compile(r"\A\ufeff?---[ \t]*\r?\n.*?^---[ \t]*\r?$", re.MULTILINE | re.DOTALL)
+LEADING_FRONTMATTER = re.compile(r"\A\ufeff?---[ \t]*(?:\r?\n|$)")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+BEARER_SECRET = re.compile(r"(?i:\bauthorization[ \t]*:[ \t]*bearer[ \t]+\S{6,})|"
+                           r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b")
+TOPIC_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 DEFAULT_MAX_OPEN_PRS = 30
 # Marks notes that are the agent's memory, not the owner's knowledge. Set only on creation.
 AGENT_TAG = "agent-memory"
@@ -49,10 +49,13 @@ class GitHub:
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 raw = r.read()
-                return r.status, json.loads(raw) if raw else None
+                try:
+                    return r.status, json.loads(raw) if raw else None
+                except (ValueError, UnicodeError) as exc:
+                    raise ProposalError("GitHub returned an invalid response") from exc
         except urllib.error.HTTPError as e:
-            raw = e.read()
-            return e.code, json.loads(raw) if raw else None
+            with e:
+                return e.code, None  # Remote error bodies can include submitted material.
 
 
 _TRANSLIT = dict(zip(
@@ -74,6 +77,41 @@ def _q(s: str) -> str:
     return urllib.parse.quote(s, safe="/")
 
 
+def name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def validate_sensitive(value: str) -> None:
+    if SECRET_LINE.search(value) or BEARER_SECRET.search(value) or "PRIVATE KEY" in value:
+        raise ProposalError("input looks like it contains a credential: refer to the secret store instead")
+
+
+def validate_label(value: str) -> None:
+    if CONTROL.search(value) or any(unicodedata.category(c) in ("Cf", "Cs") for c in value):
+        raise ProposalError("names and metadata must not contain control or invisible format characters")
+    validate_sensitive(value)
+
+
+def validate_topic(topic: str) -> str:
+    if not topic.strip() or len(topic) > 160:
+        raise ProposalError("name the subject of the proposal (1–160 characters)")
+    validate_label(topic)
+    slug = slugify(topic)
+    # Accept a previously returned server topic (including the pilot's path hash).
+    return topic if len(topic) <= 80 and TOPIC_SLUG.fullmatch(topic) else slug
+
+
+def validate_body(body: str) -> None:
+    text = body.strip()
+    if not text or len(body) > MAX_BODY:
+        raise ProposalError(f"body must be non-empty and at most {MAX_BODY} chars")
+    if LEADING_FRONTMATTER.match(text):
+        raise ProposalError("body must not include frontmatter; send only the Markdown after the Properties block")
+    if CONTROL.search(body.translate({9: None, 10: None, 13: None})):
+        raise ProposalError("body must not contain control characters")
+    validate_sensitive(body)
+
+
 class Proposer:
     def __init__(self, gh, prefix="knowledge", base="master", folder="01 Архив",
                  max_open=DEFAULT_MAX_OPEN_PRS, max_files=20, exists=lambda title: False):
@@ -83,18 +121,30 @@ class Proposer:
 
     def _guard(self, branch: str) -> None:
         """The one rule behind every write: only topic branches, never the base branch."""
-        if branch == self.base or not branch.startswith(self.prefix + "/") or len(branch) == len(self.prefix) + 1:
-            raise ProposalError(f"refusing to write to '{branch}': only {self.prefix}/<topic> branches are allowed")
+        if (branch in (self.base, "master", "main") or not branch.startswith(self.prefix + "/")
+                or not TOPIC_SLUG.fullmatch(branch.removeprefix(self.prefix + "/"))):
+            raise ProposalError("refusing to write outside managed topic branches")
 
     def _call(self, method, path, body=None, ok=(200, 201, 204)):
         status, data = self.gh.request(method, path, body)
         if status not in ok:
-            raise ProposalError(f"GitHub {method} {path} -> {status}: {(data or {}).get('message', '')}")
+            raise ProposalError(f"GitHub {method} failed (HTTP {status})")
         return data
 
+    def pages(self, route, **params):
+        page = 1
+        while True:
+            query = urllib.parse.urlencode(params | {"per_page": 100, "page": page})
+            rows = self._call("GET", route + "?" + query)
+            yield from rows
+            if len(rows) < 100:
+                break
+            page += 1
+
     def _open_prs(self) -> list[dict]:
-        data = self._call("GET", "/pulls?state=open&per_page=100")
-        return [p for p in data if p["head"]["ref"].startswith(self.prefix + "/")]
+        return [p for p in self.pages("/pulls", state="open", base=self.base)
+                if p["head"]["ref"].startswith(self.prefix + "/")
+                and (p["head"].get("repo") or {}).get("full_name") == self.gh.repo]
 
     def list_open(self) -> list[dict]:
         return [{"topic": p["head"]["ref"][len(self.prefix) + 1:], "branch": p["head"]["ref"],
@@ -107,6 +157,7 @@ class Proposer:
             return []
         out = []
         for v in [values] if isinstance(values, str) else values:
+            validate_label(v)
             v = v.strip()
             if wrapped := re.fullmatch(r"\[\[(.+)\]\]", v):
                 v = wrapped[1].strip()
@@ -119,28 +170,26 @@ class Proposer:
             raise ProposalError(f"{what}: at most 20 entries")
         return out
 
-    @staticmethod
-    def _validate_body(body: str) -> None:
-        text = body.strip()
-        if not text or len(body) > MAX_BODY:
-            raise ProposalError(f"body must be non-empty and at most {MAX_BODY} chars")
-        if LEADING_FRONTMATTER.match(text):
-            raise ProposalError("body must not include frontmatter; send only the Markdown after the Properties block")
-        if SECRET_LINE.search(body) or "PRIVATE KEY" in body:
-            raise ProposalError("body looks like it contains a credential: remove it and refer to the secret store")
+    def note_path(self, title: str) -> str:
+        validate_label(title)
+        if (not title or len(title) > 120 or len(title.encode()) > 252 or FORBIDDEN_TITLE.search(title)
+                or title.startswith(".") or title.endswith(".") or title != title.strip()):
+            raise ProposalError("use a plain note title without path separators, special characters or outer spaces")
+        return self.note_target(f"{self.folder}/{unicodedata.normalize('NFC', title)}.md")
 
-    def _validate(self, topic, title, body) -> str:
-        if not (topic or "").strip():
-            raise ProposalError("topic is empty: name the subject this note belongs to")
-        slug = slugify(topic)
-        if not title or len(title) > 120 or FORBIDDEN_TITLE.search(title) or title.startswith("."):
-            raise ProposalError("title must be 1-120 chars without / \\ : * ? \" < > | # ^ [ ] or line breaks")
-        self._validate_body(body)
-        return slug
+    def note_target(self, path: str) -> str:
+        validate_label(path)
+        if (not path.startswith(self.folder + "/") or not path.endswith(".md") or "\\" in path
+                or any(not part or part.startswith(".") or part != part.strip() for part in path.split("/"))):
+            raise ProposalError("path must be an existing Markdown note within the configured notes folder")
+        return path
 
-    def _render(self, title, body, parents, links, aliases) -> str:
+    def render_note(self, title, body, parent, links, aliases, date: datetime.date) -> str:
         """The owner's template: created, updated, aliases, parent, links, tags, then `# Title`."""
-        today = datetime.date.today().isoformat()
+        validate_body(body)
+        parents, links, aliases = (self._names(parent, "parent"), self._names(links, "links"),
+                                   self._names(aliases, "aliases"))
+        today = date.isoformat()
 
         def field(key, items, wrap):
             return [f"{key}:"] + [f"  - {json.dumps(f'[[{i}]]' if wrap else i, ensure_ascii=False)}" for i in items]
@@ -153,35 +202,9 @@ class Proposer:
             text = f"# {title}\n\n{text}"
         return "\n".join(head) + "\n" + text + "\n"
 
-    def _file_exists(self, path: str, ref: str) -> bool:
-        status, _ = self.gh.request("GET", f"/contents/{_q(path)}?ref={_q(ref)}")
-        return status == 200
-
-    def _ensure_branch(self, branch: str) -> None:
-        self._guard(branch)
-        data = self._call("GET", f"/git/ref/heads/{_q(self.base)}")
-        status, body = self.gh.request(
-            "POST", "/git/refs", {"ref": f"refs/heads/{branch}", "sha": data["object"]["sha"]})
-        if status not in (201, 422):  # 422: another agent created it first, which is fine
-            raise ProposalError(f"cannot create branch {branch}: {status} {(body or {}).get('message', '')}")
-
-    def _join_topic(self, slug: str):
-        """Return the branch, its open PR (if any), and the open proposal count."""
-        branch = f"{self.prefix}/{slug}"
-        open_prs = self._open_prs()
-        pr = next((p for p in open_prs if p["head"]["ref"] == branch), None)
-        if pr:
-            files = self._call("GET", f"/pulls/{pr['number']}/files?per_page=100")
-            if len(files) >= self.max_files:
-                raise ProposalError(f"PR for topic '{slug}' already has {len(files)} files; open a narrower topic")
-        else:
-            if len(open_prs) >= self.max_open:
-                raise ProposalError(f"{self.max_open} proposals are already open; wait for review")
-            self._ensure_branch(branch)
-        return branch, pr, len(open_prs)
-
     def _ensure_pr(self, topic: str, branch: str, pr):
         """Open the PR for a topic on its first change. Returns (pr, is_new)."""
+        self._guard(branch)
         if pr is not None:
             return pr, False
         status, data = self.gh.request("POST", "/pulls", {
@@ -194,81 +217,18 @@ class Proposer:
         # 422: a concurrent agent opened it between our check and now
         pr = next((p for p in self._open_prs() if p["head"]["ref"] == branch), None)
         if pr is None:
-            raise ProposalError(f"cannot open PR: {status} {(data or {}).get('message', '')}")
+            raise ProposalError(f"cannot open review (HTTP {status})")
         return pr, False
 
-    def propose_note(self, topic: str, title: str, body: str, parent=None, links=None, aliases=None) -> dict:
-        """Create a new note. It is agent memory by definition, so it carries the agent tag."""
-        slug = self._validate(topic, title, body)
-        parents, link_names, alias_list = (
-            self._names(parent, "parent"), self._names(links, "links"), self._names(aliases, "aliases"))
-        path = f"{self.folder}/{title}.md"
-        if self.exists(title) or self._file_exists(path, self.base):
-            raise ProposalError(f"a note named '{title}' already exists; propose a different title")
-        branch, pr, open_prs = self._join_topic(slug)
-        if self._file_exists(path, branch):
-            raise ProposalError(f"'{title}' is already proposed in topic '{slug}'")
-        self._guard(branch)
-        self._call("PUT", f"/contents/{_q(path)}", {
-            "message": f"knowledge: add {title}",
-            "content": base64.b64encode(
-                self._render(title, body, parents, link_names, alias_list).encode()).decode(),
-            "branch": branch,
-        })
-        pr, new_pr = self._ensure_pr(topic, branch, pr)
-        return self._proposal_result(pr, branch, path, new_pr, open_prs)
-
-    def propose_edit(self, topic: str, path: str, body: str, reason: str = "") -> dict:
-        """Replace the body of an existing note. Frontmatter is kept as it is, apart from `updated`.
-
-        The agent tag is never added here: a note the owner wrote stays the owner's, and only
-        notes created through propose_note carry the tag.
-        """
-        if not (topic or "").strip():
-            raise ProposalError("topic is empty: name the subject this change belongs to")
-        if (not path.startswith(self.folder + "/") or not path.endswith(".md")
-                or ".." in path.split("/") or "\\" in path):
-            raise ProposalError(f"path must be a note under '{self.folder}/', as returned by search")
-        self._validate_body(body)
-        if len(reason) > 300 or "\n" in reason:
-            raise ProposalError("reason: one line, at most 300 chars")
-        if not self._file_exists(path, self.base):
-            raise ProposalError(f"no such note: {path}; use propose_note to create a new one")
-        branch, pr, open_prs = self._join_topic(slugify(topic))
-        current = self._call("GET", f"/contents/{_q(path)}?ref={_q(branch)}")
-        old = base64.b64decode(current["content"]).decode()
-        match = re.match(r"\A---\n.*?\n---\n?", old, re.DOTALL)
-        front, old_body = (old[:match.end()], old[match.end():]) if match else ("", old)
-        if old_body.strip() == body.strip():
-            raise ProposalError("the new body is identical to the current one")
-        today = datetime.date.today().isoformat()
-        front = re.sub(r"(?m)^updated:.*$", f"updated: {today}", front, count=1)
-        whose = AGENT_TAG if re.search(rf"(?m)^\s*-\s*{re.escape(AGENT_TAG)}\s*$", front) else "owner's note"
-        title = path.rsplit("/", 1)[-1][:-3]
-        self._guard(branch)
-        self._call("PUT", f"/contents/{_q(path)}", {
-            "message": f"knowledge: edit {title} ({whose})" + (f"\n\n{reason}" if reason else ""),
-            "content": base64.b64encode((front + body.strip() + "\n").encode()).decode(),
-            "sha": current["sha"],
-            "branch": branch,
-        })
-        pr, new_pr = self._ensure_pr(topic, branch, pr)
-        return {**self._proposal_result(pr, branch, path, new_pr, open_prs),
-                "owner_note": whose != AGENT_TAG}
-
-    def _proposal_result(self, pr, branch, path, new_pr, open_prs) -> dict:
-        return {"pr": pr["html_url"], "branch": branch, "path": path, "new_pr": new_pr,
-                "open_prs": open_prs + int(new_pr), "max_open_prs": self.max_open}
-
-    def cleanup(self) -> list[str]:
+    def cleanup(self, protected=()) -> list[str]:
         """Delete topic branches that have no open PR (merged or closed).
 
         A branch must be seen orphaned on two consecutive runs: a branch created a moment ago
-        by a concurrent propose_note has no PR yet and must not be removed.
+        by a concurrent draft delivery has no PR yet and must not be removed.
         """
         open_heads = {p["head"]["ref"] for p in self._open_prs()}
         refs = self._call("GET", f"/git/matching-refs/heads/{self.prefix}/")
-        orphans = {r["ref"][len("refs/heads/"):] for r in refs} - open_heads
+        orphans = {r["ref"][len("refs/heads/"):] for r in refs} - open_heads - set(protected)
         deleted = []
         for branch in orphans & self._orphans:
             self._guard(branch)
