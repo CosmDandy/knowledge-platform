@@ -234,6 +234,10 @@ def sync(root: str | Path, db_path: str | Path, full: bool = False, include: lis
     With an embedder, chunks without a vector are embedded at the end (identical text comes from the cache).
     """
     root = Path(root).resolve()
+    # A missing snapshot must not be interpreted as a vault with deleted notes.
+    for directory in (root, *(root / folder for folder in include or ())):
+        if not directory.is_dir():
+            raise FileNotFoundError(f"vault directory is not available: {directory}")
     con = connect(db_path)
     stored = con.execute("SELECT v FROM state WHERE k='format'").fetchone()
     full = full or stored is None or stored[0] != str(FORMAT)  # an old index layout is rebuilt, not patched

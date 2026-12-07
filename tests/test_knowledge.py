@@ -160,6 +160,19 @@ class KP(unittest.TestCase):
         self.assertEqual(query.related(con, "A/Net.md"), {"error": "unknown note: A/Net.md"})
         self.assertEqual(query.search(con, "Сеть")["results"][0]["path"], "A/Network.md")
 
+    def test_missing_vault_keeps_the_index(self):
+        offline = self.root.with_name("offline")
+        self.root.rename(offline)
+        with self.assertRaises(FileNotFoundError):
+            index.sync(self.root, self.db)
+        self.assertEqual(query.status(self.con)["notes"], 3)
+
+    def test_missing_include_keeps_the_index(self):
+        (self.root / "A").rename(self.root / "offline")
+        with self.assertRaises(FileNotFoundError):
+            index.sync(self.root, self.db, include=["A"])
+        self.assertEqual(query.status(self.con)["notes"], 3)
+
     def test_rebuild_equals_incremental(self):
         before = query.status(self.con)
         index.sync(self.root, self.db, full=True)
