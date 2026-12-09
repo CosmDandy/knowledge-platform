@@ -12,6 +12,7 @@ from mcp.client.stdio import stdio_client
 from knowledge.drafts import DraftStore
 from knowledge.sections import PILOT_PARENT, PILOT_PATH
 from tests.test_delivery import Git
+from tests.test_snapshot import init_repo, record
 
 GENERIC_PATH = "01 Архив/Synthetic.md"
 PILOT_TEXT = f"# Machines\n\n## {PILOT_PARENT}\n\n| ВМ | Purpose |\n| --- | --- |\n| `vm-demo` | Training |\n\n## Neighbour\nKeep.\n"
@@ -28,8 +29,12 @@ def run_fixture():
     index.sync(Path(server.DB).parent, server.DB)
     if server.proposer:
         forge = ReadOnlyGit()
-        forge.trees["tree0"] = {PILOT_PATH: PILOT_TEXT, GENERIC_PATH: "# Synthetic\n## Scope\nOriginal.\n"}
+        notes = {PILOT_PATH: PILOT_TEXT, GENERIC_PATH: "# Synthetic\n## Scope\nOriginal.\n"}
+        remote = Path(server.DB).parent / "fixture-git"
+        forge.refs["master"] = record(forge, init_repo(remote, notes), notes)
         server.proposer.gh = forge
+        server.snapshot.remote = str(remote)
+        server.snapshot.refresh()
     server.mcp.run(transport="stdio")
 
 
@@ -76,6 +81,8 @@ class WireTests(unittest.TestCase):
             self.assertEqual((await call("resolve_target", project="code-kvt", kind="vm", object_name="vm-demo"))["state"],
                              "conflict")
             r = await call("resolve_target", **args)
+            self.assertEqual(r["body"], "Original.")
+            self.assertGreaterEqual(r["snapshot_age_ms"], 0)
             self.assertEqual((await call("status"))["drafts"], [])
             self.assertEqual((await call("propose_edit", **r["target"], expected_revision=r["revision"],
                                          body=r["body"]))["state"], "unchanged")

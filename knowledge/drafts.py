@@ -3,7 +3,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 
 from .proposals import ProposalError, validate_body
 
@@ -36,23 +36,32 @@ class DraftStore:
             db.execute("""CREATE TABLE IF NOT EXISTS batches(topic TEXT PRIMARY KEY, id TEXT NOT NULL, items TEXT NOT NULL,
                 parent TEXT, sha TEXT, failure TEXT)""")
 
-    def read(self, path, heading):
-        with closing(sqlite3.connect(self.path)) as db:
-            db.row_factory = sqlite3.Row
-            row = db.execute("SELECT * FROM sections WHERE path=? AND heading=?", (path, heading)).fetchone()
+    @contextmanager
+    def read_view(self):
+        with closing(sqlite3.connect(self.path, timeout=0)) as db:
+            db.execute("BEGIN")
+            yield db
+
+    def _read_db(self, db):
+        return nullcontext(db) if db is not None else closing(sqlite3.connect(self.path))
+
+    def read(self, path, heading, *, db=None):
+        with self._read_db(db) as con:
+            con.row_factory = sqlite3.Row
+            row = con.execute("SELECT * FROM sections WHERE path=? AND heading=?", (path, heading)).fetchone()
             return dict(row) if row else None
 
-    def owners(self, path):
+    def owners(self, path, *, db=None):
         """An open review disappearing must not route a frozen draft into a second topic."""
-        with closing(sqlite3.connect(self.path)) as db:
-            return list(db.execute("""SELECT topic,pr FROM (
+        with self._read_db(db) as con:
+            return list(con.execute("""SELECT topic,pr FROM (
                 SELECT topic FROM sections WHERE path=? UNION
                 SELECT b.topic FROM batches b,json_each(b.items) i WHERE json_extract(i.value,'$.path')=?
                 ) LEFT JOIN bindings USING(topic)""", (path, path)))
 
-    def current_topic(self, topic):
-        with closing(sqlite3.connect(self.path)) as db:
-            while row := db.execute("SELECT successor FROM successors WHERE topic=?", (topic,)).fetchone():
+    def current_topic(self, topic, *, db=None):
+        with self._read_db(db) as con:
+            while row := con.execute("SELECT successor FROM successors WHERE topic=?", (topic,)).fetchone():
                 topic = row[0]
         return topic
 
@@ -120,10 +129,10 @@ class DraftStore:
                 db.execute("INSERT OR IGNORE INTO bindings VALUES(?,?)", (topic, pr))
             return outcome
 
-    def batch(self, topic):
-        with closing(sqlite3.connect(self.path)) as db:
-            db.row_factory = sqlite3.Row
-            row = db.execute("SELECT * FROM batches LEFT JOIN bindings USING(topic) WHERE topic=?", (topic,)).fetchone()
+    def batch(self, topic, *, db=None):
+        with self._read_db(db) as con:
+            con.row_factory = sqlite3.Row
+            row = con.execute("SELECT * FROM batches LEFT JOIN bindings USING(topic) WHERE topic=?", (topic,)).fetchone()
             return (dict(row) | {"items": json.loads(row["items"])}) if row else None
 
     def freeze(self, topic):
@@ -174,10 +183,10 @@ class DraftStore:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE batches SET failure=? WHERE topic=?", (code, topic))
 
-    def pending(self):
-        with closing(sqlite3.connect(self.path)) as db:
-            db.row_factory = sqlite3.Row
-            return [dict(r) for r in db.execute("""SELECT topic,'staged' AS state, COUNT(*) AS changes,
+    def pending(self, *, db=None):
+        with self._read_db(db) as con:
+            con.row_factory = sqlite3.Row
+            return [dict(r) for r in con.execute("""SELECT topic,'staged' AS state, COUNT(*) AS changes,
                 MIN(first_at) AS since, NULL AS failure FROM sections GROUP BY topic UNION ALL
                 SELECT topic,'publishing',json_array_length(items),NULL,failure FROM batches ORDER BY topic""")]
 

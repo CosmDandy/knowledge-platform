@@ -20,6 +20,7 @@ from . import auth, embeddings, index, query, sections
 from .delivery import Delivery
 from .drafts import DraftStore
 from .proposals import DEFAULT_MAX_OPEN_PRS, GitHub, ProposalError, Proposer, name_key, validate_label
+from .snapshot import POLL_SECONDS, Snapshot
 
 VAULT = os.environ.get("KNOWLEDGE_VAULT", "/vault")
 DB = os.environ.get("KNOWLEDGE_DB", "/data/knowledge.db")
@@ -83,6 +84,8 @@ def _make_delivery(proposer):
 
 proposer = _make_proposer()
 delivery = _make_delivery(proposer)
+snapshot = (Snapshot(proposer, delivery._ref, os.path.join(os.path.dirname(DB), "snapshot.git"),
+                     f"https://github.com/{proposer.gh.repo}.git", proposer.gh.token) if delivery else None)
 # Cleanup and delivery must never change refs concurrently. Admission only uses the queue lock.
 _publication_lock = threading.Lock()
 _WRITE_OFF = json.dumps({"state": "disabled", "error": "writing is disabled: KNOWLEDGE_GITHUB_TOKEN is not set"})
@@ -141,11 +144,22 @@ async def resolve_target(project: str | None = None, kind: str | None = None, ob
     registered pilot, or path/heading/topic for an existing section. Copy target and revision into propose_edit.
     A pilot target with can_create_child and no prose is eligibility, not permission to copy inventory.
     """
-    return await _draft_call(lambda: delivery.resolve(project, kind, object_name, path=path, heading=heading, topic=topic),
-                             resolving=True)
+    if delivery is None:
+        return _WRITE_OFF
+
+    def run():
+        return _j(delivery.resolve(project, kind, object_name, path=path, heading=heading, topic=topic,
+                                   view=snapshot.current()))
+
+    try:
+        return await anyio.to_thread.run_sync(run)
+    except ProposalError as exc:
+        return _j({"state": getattr(exc, "state", "conflict"), "error": str(exc)})
+    except sqlite3.Error:
+        return _j({"state": "unavailable", "error": "draft queue unavailable; retry the section lookup"})
 
 
-async def _draft_call(operation, *, resolving=False):
+async def _draft_call(operation):
     if delivery is None:
         return _WRITE_OFF
 
@@ -156,8 +170,7 @@ async def _draft_call(operation, *, resolving=False):
     try:
         return await anyio.to_thread.run_sync(run)
     except ProposalError as exc:
-        state = getattr(exc, "state", "conflict") if resolving else "conflict"
-        return _j({"state": state, "error": str(exc)})
+        return _j({"state": "conflict", "error": str(exc)})
     except (OSError, sqlite3.Error):
         return _j({"state": "conflict", "error": "proposal source or queue unavailable; inspect status and retry"})
 
@@ -238,10 +251,15 @@ def _draft_tick(now: int) -> None:
     for topic in delivery.store.due_topics(now):
         with _publication_lock:
             try:
-                delivery.publish(topic, due_at=now)
+                changed = delivery.publish(topic, due_at=now)
             except Exception as exc:  # noqa: BLE001 - retry each durable batch independently
                 code = str(exc) if isinstance(exc, ProposalError) else type(exc).__name__
                 delivery.store.failed(topic, code[:150])
+                if snapshot:
+                    snapshot.wake.set()
+            else:
+                if changed and snapshot:
+                    snapshot.invalidate()
 
 
 def _draft_worker() -> None:
@@ -253,10 +271,25 @@ def _draft_worker() -> None:
         time.sleep(60)
 
 
+def _snapshot_worker() -> None:
+    while True:
+        snapshot.wake.clear()
+        try:
+            snapshot.refresh()
+        except Exception as exc:  # noqa: BLE001
+            print(f"snapshot refresh failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+        snapshot.wake.wait(POLL_SECONDS)
+
+
+def _start_draft_workers() -> None:
+    if delivery:
+        threading.Thread(target=_snapshot_worker, daemon=True).start()
+        threading.Thread(target=_draft_worker, daemon=True).start()
+
+
 def main() -> None:
     index.sync(VAULT, DB, include=INCLUDE)
-    if delivery:
-        threading.Thread(target=_draft_worker, daemon=True).start()
+    _start_draft_workers()
     mcp.run(transport="stdio")
 
 
@@ -269,8 +302,7 @@ def main_http() -> None:
           f"writing {'enabled' if proposer else 'disabled'}; semantic {'on' if embedder else 'off'}",
           file=sys.stderr, flush=True)
     threading.Thread(target=_maintenance, daemon=True).start()
-    if delivery:
-        threading.Thread(target=_draft_worker, daemon=True).start()
+    _start_draft_workers()
     host = os.environ.get("KNOWLEDGE_HOST", "127.0.0.1")
     # The port is published on the tailnet address only, and every request needs the bearer token.
     app = mcp.streamable_http_app(

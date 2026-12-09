@@ -18,6 +18,7 @@ from .proposals import (
     validate_sensitive,
     validate_topic,
 )
+from .snapshot import review_file_keys
 
 
 class Delivery:
@@ -37,12 +38,13 @@ class Delivery:
     def _reviews(self):
         return self.p._open_prs()
 
-    def _review(self, path, default):
+    def _review(self, path, default, *, view=None):
         matches = []
-        for pr in self._reviews():
-            if pr["head"]["ref"] == default or any(name_key(path) in
-                    (name_key(f["filename"]), name_key(f.get("previous_filename") or ""))
-                    for f in self.p.pages(f"/pulls/{pr['number']}/files")):
+        key = name_key(path)
+        for pr in view.reviews if view is not None else self._reviews():
+            number = pr["number"]
+            if pr["head"]["ref"] == default or key in (view.files[number] if view is not None
+                                                      else review_file_keys(self.p.pages(f"/pulls/{number}/files"))):
                 matches.append(pr)
         if len(matches) > 1:
             raise ProposalError("ambiguous open reviews: " + ", ".join(str(p["number"]) for p in matches))
@@ -57,14 +59,14 @@ class Delivery:
         except (ValueError, UnicodeError) as exc:
             raise ProposalError("target must be valid UTF-8 Markdown") from exc
 
-    def _select(self, path, default, *, implicit=False):
-        owners = self.store.owners(path)
-        default = self.store.current_topic(default)
+    def _select(self, path, default, *, implicit=False, view=None, db=None):
+        owners = self.store.owners(path, db=db)
+        default = self.store.current_topic(default, db=db)
         if implicit and len(owners) == 1:
             default = owners[0][0]
-        pr = self._review(path, self.p.prefix + "/" + default)
+        pr = self._review(path, self.p.prefix + "/" + default, view=view)
         topic = pr["head"]["ref"].removeprefix(self.p.prefix + "/") if pr else default
-        if topic != default and any(r["topic"] == default for r in self.store.pending()):
+        if topic != default and any(r["topic"] == default for r in self.store.pending(db=db)):
             raise ProposalError("the requested topic has pending work and another review owns this path")
         self.p._guard(self.p.prefix + "/" + topic)
         if any(owner != topic or (number is not None and (not pr or pr["number"] != number))
@@ -75,10 +77,23 @@ class Delivery:
     def _review_paths(self, number):
         return {f["filename"] for f in self.p.pages(f"/pulls/{number}/files")} if number is not None else set()
 
-    def resolve(self, *args, **kwargs):
-        return self._resolve(*args, **kwargs)[0]
+    @staticmethod
+    def _revision_scope(result):
+        identity = [result[key] for key in ("path", "heading", "topic", "number")]
+        return "section:" + revision(json.dumps(identity)) + ":"
 
-    def _resolve(self, project=None, kind=None, object_name=None, *, path=None, heading=None, topic=None):
+    def resolve(self, *args, view=None, **kwargs):
+        if view is None:
+            result, _ = self._resolve(*args, **kwargs)
+        else:
+            with self.store.read_view() as db:
+                result, _ = self._resolve(*args, view=view, db=db, **kwargs)
+            result["snapshot_age_ms"] = view.age_ms()
+        result["revision"] = self._revision_scope(result) + result["revision"]
+        return result
+
+    def _resolve(self, project=None, kind=None, object_name=None, *, path=None, heading=None, topic=None,
+                 view=None, db=None):
         implicit = topic is None
         if any(v is not None for v in (project, kind, object_name)):
             if not all((project, kind, object_name)) or path is not None or heading is not None:
@@ -99,10 +114,17 @@ class Delivery:
                 raise ProposalError("use the code-kvt/vm resolver for the canonical VM note")
             pilot, spec, default = False, {"mode": "section"}, ""
         validate_label(object_name if object_name is not None else heading)
-        chosen, pr = self._select(path, validate_topic(topic) if topic is not None else default, implicit=implicit)
-        ref = pr["head"]["sha"] if pr else self._ref(self.p.base)
-        self._regular(self._entry(ref, path))
-        text = self._text(path, ref)
+        chosen, pr = self._select(path, validate_topic(topic) if topic is not None else default,
+                                  implicit=implicit, view=view, db=db)
+
+        def base_ref():
+            return view.base if view is not None else self._ref(self.p.base)
+
+        ref = pr["head"]["sha"] if pr else base_ref()
+        read_text = view.text if view is not None else self._text
+        if view is None:
+            self._regular(self._entry(ref, path))
+        text = read_text(path, ref)
         s, missing = sections.pilot_target(text, object_name) if pilot else (
             sections.section(text, object_name if object_name is not None else heading), None)
         if scrub(s.body) != s.body:
@@ -110,17 +132,17 @@ class Delivery:
         validate_sensitive(s.body)
         validate_label(s.heading)
         if missing and pr:
-            self._check_child_source(self._text(path, self._ref(self.p.base)), object_name, missing)
+            self._check_child_source(read_text(path, base_ref()), object_name, missing)
         body, source = s.body, "review" if pr else "published"
         base = missing or revision(body)
-        batch = self.store.batch(chosen)
+        batch = self.store.batch(chosen, db=db)
         for r in batch["items"] if batch else []:
             if (r["path"], r["heading"]) == (path, s.heading):
                 if base != r["base_revision"] and body != r["body"]:
                     raise ProposalError("frozen draft conflicts with its source; inspect status")
                 body, source, base = r["body"], "publishing", revision(r["body"])
                 break
-        draft = self.store.read(path, s.heading)
+        draft = self.store.read(path, s.heading, db=db)
         if draft:
             if draft["base_revision"] != base or draft["topic"] != chosen:
                 raise ProposalError("draft conflicts with its source; inspect the pending topic")
@@ -146,16 +168,19 @@ class Delivery:
         if body.strip():
             validate_body(body)
         r, spec = self._resolve(project, kind, object_name, path=path, heading=heading, topic=topic)
+        scope = self._revision_scope(r)
+        if not expected_revision.startswith(scope):
+            raise ProposalError("target or review changed; resolve the section again")
         if (r["base_revision"].startswith("child:") and body and revision(body) != r["revision"]
                 and (not verified_fact or not sections.fact_prose(body))):
             raise ProposalError("creation requires a separately verified durable fact, not an inventory entry or placeholder")
         result = self.store.stage(path=r["path"], heading=r["heading"], topic=r["topic"], pr=r["number"],
-                                  base_revision=r["base_revision"], expected_revision=expected_revision,
+                                  base_revision=r["base_revision"], expected_revision=expected_revision.removeprefix(scope),
                                   body=body, now=now, spec=spec, max_files=self.p.max_files,
                                   review_paths=self._review_paths(r["number"]))
+        current = r["base_revision"] if result == "withdrawn" else r["revision"] if result == "unchanged" else revision(body)
         return {"state": result, "path": r["path"], "heading": r["heading"], "topic": r["topic"],
-                "revision": r["base_revision"] if result == "withdrawn" else r["revision"] if result == "unchanged"
-                else revision(body)}
+                "revision": scope + current}
 
     @staticmethod
     def _note_name(path):
@@ -414,8 +439,9 @@ class Delivery:
                     raise ProposalError("review closed; draft retained")
                 if self._contains(pr["head"]["sha"], batch["sha"]):
                     self._finish(topic, pr["number"])
-                    return
-                return self._next_batch(topic)
+                    return True
+                self._next_batch(topic)
+                return True
         else:
             open_prs = list(self._reviews())
             pr = next((p for p in open_prs if p["head"]["ref"] == branch), None)
@@ -432,9 +458,10 @@ class Delivery:
                         raise ProposalError("review closed; draft retained")
                     if self._contains(previous["head"]["sha"], batch["sha"]):
                         self._finish(topic, previous["number"])
-                        return
+                        return True
                     if not head or previous["head"]["sha"] == head:
-                        return self._next_batch(topic)
+                        self._next_batch(topic)
+                        return True
                     raise ProposalError("branch changed after its review merged; draft retained")
                 if head and not self._contains(head, batch["sha"]):
                     raise ProposalError("branch exists without an open review")
@@ -444,7 +471,7 @@ class Delivery:
             # The batch already landed. Record its receipt, even if a later path/limit change
             # would prevent sending the same batch today.
             self._finish(topic, pr["number"])
-            return
+            return True
         paths = self._review_paths(pr["number"] if pr else None)
         targets = {r["path"] for r in batch["items"]}
         if len(paths | targets) > self.p.max_files:
@@ -497,3 +524,4 @@ class Delivery:
         if not self._contains(confirmed["head"]["sha"], sha):
             raise ProposalError("review has not acknowledged the batch commit")
         self._finish(topic, confirmed["number"])
+        return True

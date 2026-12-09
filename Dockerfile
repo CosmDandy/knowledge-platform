@@ -4,6 +4,8 @@ WORKDIR /app
 
 # Heavy, rarely changing layers first: dependencies, then the embedding model, then the code.
 RUN pip install --no-cache-dir "mcp>=2" "fastembed>=0.7" "numpy>=2"
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 # Semantic search is off by default. With --build-arg EMBED_MODEL=1 the model is baked into the image
 # (the container's root is read-only and needs no network at runtime); enable it with KNOWLEDGE_SEMANTIC=on.

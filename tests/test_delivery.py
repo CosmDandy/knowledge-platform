@@ -2,17 +2,19 @@ import base64
 import hashlib
 import json
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from knowledge.delivery import Delivery
 from knowledge.drafts import IDLE_SECONDS, DraftStore
 from knowledge.proposals import ProposalError, Proposer
 from knowledge.sections import PILOT_PARENT, PILOT_PATH, normalized_body, section
+from knowledge.snapshot import View
 
 
 def digest(obj):
@@ -227,12 +229,18 @@ class DeliveryTest(unittest.TestCase):
 
         index_db = self.db.with_name("index.db")
         index.sync(self.db.parent, index_db)
-        with patch.multiple(server, delivery=self.d, proposer=self.p, DB=str(index_db)):
+        view = View("c0", (), {}, {"c0": {self.gh.path: b"blob"}},
+                    {b"blob": self.gh.text("c0", self.gh.path).encode()}, time.monotonic())
+        snapshot = Mock()
+        snapshot.current.return_value = view
+        with patch.multiple(server, delivery=self.d, proposer=self.p, snapshot=snapshot, DB=str(index_db)):
             tools = asyncio.run(server.mcp.list_tools())
             self.assertEqual({tool.name for tool in tools}, {
                 "search", "read", "related", "status", "resolve_target", "propose_note", "propose_edit", "list_proposals",
             })
-            r = call("resolve_target", project="lab", kind="vm", object_name="vm2")
+            with (patch.object(self.d, "lock", None),
+                  patch.object(self.gh, "request", side_effect=AssertionError("unexpected forge call"))):
+                r = call("resolve_target", project="lab", kind="vm", object_name="vm2")
             args = r["target"] | {"expected_revision": r["revision"]}
             self.assertEqual(call("propose_edit", **args, body="MCP")["state"], "staged")
             self.assertEqual(call("propose_edit", **args, body="MCP")["state"], "unchanged")
@@ -471,16 +479,20 @@ class DeliveryTest(unittest.TestCase):
             self.note()
         self.d.publish("example")
         self.note(topic="another")
-        with patch.object(server, "delivery", self.d):
+        snapshot = Mock()
+        with patch.multiple(server, delivery=self.d, snapshot=snapshot):
             server._draft_tick(IDLE_SECONDS)
             self.assertEqual(self.d.store.batch("another")["failure"], "review queue is full")
             self.gh.prs[0]["state"] = "closed"
             with patch.object(self.gh, "request", side_effect=ConnectionError):
                 server._draft_tick(IDLE_SECONDS)
             self.assertEqual(self.d.store.batch("another")["failure"], "ConnectionError")
-            self.restart()
-            with patch.object(server, "delivery", self.d):
-                server._draft_tick(IDLE_SECONDS)
+        self.assertEqual(snapshot.wake.set.call_count, 2)
+        snapshot.invalidate.assert_not_called()
+        self.restart()
+        with patch.multiple(server, delivery=self.d, snapshot=snapshot):
+            server._draft_tick(IDLE_SECONDS)
+        snapshot.invalidate.assert_called_once_with()
         self.assertEqual(len(self.gh.prs), 2)
         self.assertFalse(self.d.store.pending())
 
