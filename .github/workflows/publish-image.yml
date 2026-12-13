@@ -17,7 +17,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Build linux/amd64 image
-        run: docker build --platform linux/amd64 --label org.opencontainers.image.source=https://github.com/CosmDandy/knowledge-platform --tag "ghcr.io/cosmdandy/knowledge-platform:${GITHUB_SHA}" .
+        run: docker build --platform linux/amd64 --build-arg EMBED_MODEL=1 --label org.opencontainers.image.source=https://github.com/CosmDandy/knowledge-platform --tag "ghcr.io/cosmdandy/knowledge-platform:${GITHUB_SHA}" .
+      - name: Verify offline semantic search
+        run: docker run --rm --network none --read-only --tmpfs /tmp --entrypoint python "ghcr.io/cosmdandy/knowledge-platform:${GITHUB_SHA}" -c "from knowledge.embeddings import Embedder; assert Embedder('/opt/models').embed(['probe']).shape == (1, 384)"
       - name: Publish to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}

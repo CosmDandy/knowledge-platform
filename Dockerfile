@@ -15,7 +15,7 @@ ENV KNOWLEDGE_MODEL_DIR=/opt/models
 COPY knowledge/embeddings.py /build/embeddings.py
 RUN if [ "$EMBED_MODEL" = "1" ]; then \
       cd /build && python -c "import embeddings; embeddings.Embedder('/opt/models').embed(['warm up'])" \
-      && chmod -R a+rX /opt/models; fi; rm -rf /build
+      && chmod -R a+rX /opt/models; fi && rm -rf /build
 
 COPY pyproject.toml ./
 COPY knowledge ./knowledge

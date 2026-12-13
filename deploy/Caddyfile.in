@@ -1,0 +1,17 @@
+knowledge.ai.cosmdandy.dev {
+	tls {
+		dns cloudflare {env.CF_DNS_API_TOKEN}
+	}
+	@office remote_ip OFFICE_CIDRS
+	handle @office {
+		handle /mcp {
+			reverse_proxy knowledge-mcp:7234
+		}
+		handle {
+			respond 404
+		}
+	}
+	handle {
+		respond 403
+	}
+}

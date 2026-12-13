@@ -27,6 +27,8 @@ vault (~/knowledge, :ro) ─► индексатор (SQLite FTS5 + граф) �
 
 ## Запуск (контейнер)
 
+Для серверной ВМ за Caddy: [стек, приёмка и откат](docs/vm.md). Команды ниже относятся к Mac.
+
 ```sh
 docker compose up -d --build                                   # проверка на loopback
 KNOWLEDGE_BIND=100.64.0.1 docker compose up -d                 # боевой: порт только на tailnet-адресе

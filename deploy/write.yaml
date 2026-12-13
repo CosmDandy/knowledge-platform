@@ -1,0 +1,14 @@
+services:
+  knowledge:
+    secrets: [github_token]
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        token=$$(cat /run/secrets/github_token)
+        test -n "$$token"
+        export KNOWLEDGE_GITHUB_TOKEN="$$token"
+        exec knowledge-mcp-http
+secrets:
+  github_token:
+    file: ./secrets/github-token
