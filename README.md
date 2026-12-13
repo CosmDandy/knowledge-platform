@@ -5,7 +5,7 @@ Read-only индексатор Markdown + граф ссылок + MCP-серве
 ## Как это устроено
 
 ```
-vault (~/knowledge, :ro) ─► индексатор (SQLite FTS5 + граф) ─► MCP по HTTP на tailnet-адресе
+vault (git-sync, :ro) ─► индексатор (SQLite FTS5 + граф) ─► MCP за HTTPS-прокси
                                                                        │
       propose_edit / propose_note ─► SQLite-черновики ─► фоновая доставка ─► PR на тему
 ```
@@ -27,14 +27,10 @@ vault (~/knowledge, :ro) ─► индексатор (SQLite FTS5 + граф) �
 
 ## Запуск (контейнер)
 
-Для серверной ВМ за Caddy: [стек, приёмка и откат](docs/vm.md). Команды ниже относятся к Mac.
+Рабочий сервис: `https://knowledge.ai.cosmdandy.dev/mcp` на `dev-lab`. [Стек, приёмка и откат](docs/vm.md). Mac для работы сервиса не нужен. Локальная проверка **без записи**:
 
 ```sh
-docker compose up -d --build                                   # проверка на loopback
-KNOWLEDGE_BIND=100.64.0.1 docker compose up -d                 # боевой: порт только на tailnet-адресе
-sops exec-env secrets.sops.yaml 'KNOWLEDGE_BIND=100.64.0.1 docker compose up -d'   # с записью, токен из sops
-
-claude mcp add -s user -t http knowledge http://100.64.0.1:7234/mcp   # подключить (любой узел tailnet)
+KNOWLEDGE_BIND=127.0.0.1 KNOWLEDGE_GITHUB_TOKEN= docker compose up -d --build
 ```
 
 Переменные: `KNOWLEDGE_BIND`, `KNOWLEDGE_PORT` (7234), `KNOWLEDGE_VAULT_PATH`, `KNOWLEDGE_INCLUDE` (по умолчанию `01 Архив`; список через запятую, пусто = весь vault), `KNOWLEDGE_GITHUB_REPO`, `KNOWLEDGE_GITHUB_TOKEN`. Лимиты и префикс веток — в `knowledge/server.py`.
@@ -60,14 +56,14 @@ python3 -m unittest discover -s tests -t .
 - Коммиты из API без подписи (`unsigned`): после squash-merge через GitHub в `master` попадает коммит, подписанный самим GitHub.
 - `.` и `-` — символы токена, поэтому `10.0.0.5` ищется целиком; завершающая точка предложения отделяется только в тексте для FTS.
 - Поиск без стемминга: форма слова должна совпасть. Морфология — этап 4, если упрёмся.
-- Аутентификация: bearer-токен на каждом запросе (`knowledge/auth.py`). Токен лежит в sops (`KNOWLEDGE_MCP_TOKEN`), на клиентах в `~/.config/knowledge-platform/token`, в контейнер попадает файлом `/run/secrets/knowledge_token`, а не переменной окружения. Без токена сервер не стартует (`KNOWLEDGE_AUTH=off` только для отката). Порт по-прежнему опубликован только на адресе tailnet.
+- Аутентификация: bearer-токен на каждом запросе (`knowledge/auth.py`). Токен лежит в sops (`KNOWLEDGE_MCP_TOKEN`), на клиентах в `~/.config/knowledge-platform/token`, в контейнер попадает файлом `/run/secrets/knowledge_token`, а не переменной окружения. Без токена сервер не стартует (`KNOWLEDGE_AUTH=off` только для отката). Порт MCP на ВМ не публикуется: снаружи отвечает Caddy на HTTPS.
 - По умолчанию индексируется только `01 Архив`: дневник и библиотека недоступны ни одному узлу tailnet. Книги не индексируются в любом случае.
 - Доставка идёт через GitHub REST без локального клона и force-push. SQLite и ревизии разделов позволяют нескольким агентам безопасно вносить изменения в одну тему.
 - Контейнер: vault `:ro`, корневая ФС только для чтения, без capabilities, процесс не от root.
 
 ## Не сделано
 
-Этапы 0–2 спецификации (бэкап, миграция памяти Claude), веб-интерфейс, перенос на `pve-local-l-02`, Qdrant/Neo4j. Фактическое состояние vault и блокеры — `docs/current-state.md`.
+Этапы 0–2 спецификации (бэкап, миграция памяти Claude), веб-интерфейс, Qdrant/Neo4j. Фактическое состояние vault и блокеры — `docs/current-state.md`.
 
 ## Откат
 

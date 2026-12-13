@@ -20,10 +20,10 @@ Notes written into the vault are in Russian.
 ```sh
 python3 -m unittest discover -s tests -t .          # must stay green
 uvx ruff check --config pyproject.toml .            # must stay clean
-sops exec-env secrets.sops.yaml 'KNOWLEDGE_BIND=100.64.0.1 docker compose up -d --build'   # deploy
+KNOWLEDGE_BIND=127.0.0.1 KNOWLEDGE_GITHUB_TOKEN= docker compose up -d --build   # local read-only check
 ```
 
-The container serves `http://100.64.0.1:7234/mcp` on the tailnet. Only `01 Архив` is indexed.
+Production serves `https://knowledge.ai.cosmdandy.dev/mcp` from dev-lab behind Caddy. Only `01 Архив` is indexed. Follow `docs/vm.md` for deployments and single-writer rollback.
 
 ## Invariants (do not weaken)
 
@@ -43,5 +43,4 @@ The container serves `http://100.64.0.1:7234/mcp` on the tailnet. Only `01 Ар�
 `code-kvt` is moved (vault PRs #5, #6 merged); the other projects are not. The brief for the next run is
 `docs/tasks/memory-migration.md`.
 
-Open item, not yet built: the Mac does not pull the vault automatically after a merge
-(obsidian-git auto-pull is off), so new memory shows up in search only after a manual `git pull`.
+The server uses a read-only deploy key and git-sync to follow vault master independently of the Mac.
