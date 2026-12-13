@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Knowledge · Usage</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script defer src="/dashboard.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar"><strong><span>◫</span> Knowledge</strong>
+    <nav><a href="#notes">Notes</a><a href="#search">Search</a><a href="#library">Library</a><a href="#agents">Agents</a></nav>
+    <button id="theme">Theme</button></div></header>
+  <main class="wrap">
+    <div class="bar"><h1>Usage overview</h1><small id="range"></small></div>
+    <form id="filters">
+      <label>Period<select name="days"><option value="1">Today</option><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option><option value="0">All time</option></select></label>
+      <label>Project<select id="project" name="project"><option value="">All projects</option></select></label>
+      <label>Origin<select id="memory" name="memory"><option value="all">All notes</option><option value="agent">Agent memory</option><option value="owner">Owner</option></select></label>
+      <label>Parent note<input name="parent" placeholder="Title, path or alias"></label><button>Apply</button>
+    </form>
+    <p role="status" id="status"></p>
+    <div id="results" hidden>
+      <div id="overview" class="metrics"></div>
+      <article><div class="bar"><h2>Activity</h2><small><b>●</b> Reads　<i>●</i> Searches · UTC</small></div><div id="trend"></div></article>
+      <section id="notes"><div class="bar"><h2>Notes</h2><input id="filter" type="search" placeholder="Filter by path" aria-label="Filter by path"></div>
+        <p>One impression per result. Reads count successful responses, not evidence that an answer used the note. Select a column to sort.</p>
+        <div id="note-list"></div></section>
+      <section id="search"><h2>Search quality</h2><p>Search totals cover the selected project. Origin and parent narrow note-level results only. Open rate uses searches with a known session.</p>
+        <div id="quality" class="metrics"></div><div id="sources"></div></section>
+      <section id="library"><h2>Library health</h2><p>Never read is global since tracking began. Review: 3+ reads and unchanged for 90 days. Noise: 5+ tracked impressions, no opens.</p>
+        <div class="metrics" id="health"></div><div id="candidates"></div></section>
+      <section id="agents"><h2>Agents</h2><p>Unknown means the client did not supply the field. Session counts and averages use identified conversations only, for up to 90 days.</p>
+        <div id="clients"></div></section>
+    </div>
+  </main>
+</body>
+</html>

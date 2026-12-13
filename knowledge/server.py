@@ -17,9 +17,13 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from . import auth, embeddings, index, query, sections
+from .analytics import Analytics
+from .dashboard import Dashboard
 from .delivery import Delivery
 from .drafts import DraftStore
+from .observation import Observer
 from .proposals import DEFAULT_MAX_OPEN_PRS, GitHub, ProposalError, Proposer, name_key, validate_label
+from .reports import report
 from .snapshot import POLL_SECONDS, Snapshot
 
 VAULT = os.environ.get("KNOWLEDGE_VAULT", "/vault")
@@ -42,6 +46,10 @@ mcp = MCPServer("knowledge", instructions=INSTRUCTIONS)
 _LOCAL_READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 _FORGE_READ = ToolAnnotations(readOnlyHint=True)
 _DRAFT_WRITE = ToolAnnotations(readOnlyHint=False)
+analytics = Analytics(path) if (path := os.environ.get("KNOWLEDGE_ANALYTICS")) else None
+if analytics:
+    observer = Observer(analytics, os.environ.get("KNOWLEDGE_DEBUG_LOG") == "on")
+    mcp.middleware.append(observer)
 # Semantic search is opt-in: KNOWLEDGE_SEMANTIC=on loads the model (about 800 MB of RAM); otherwise the
 # server is keyword-only and never touches it.
 embedder = (embeddings.Embedder(os.environ.get("KNOWLEDGE_MODEL_DIR"))
@@ -79,7 +87,7 @@ def _make_delivery(proposer):
     routes = json.loads(os.environ.get("KNOWLEDGE_DRAFT_ROUTES", "").strip() or "{}")
     if routes not in ({}, {"code-kvt": {"vm": sections.PILOT_PATH}}):
         raise ValueError("only the approved code-kvt/vm draft route can be configured")
-    return Delivery(proposer, DraftStore(os.path.join(os.path.dirname(DB), "drafts.db")), routes)
+    return Delivery(proposer, DraftStore(os.path.join(os.path.dirname(DB), "drafts.db")), routes, analytics)
 
 
 proposer = _make_proposer()
@@ -134,7 +142,38 @@ def status() -> str:
     if delivery:
         result["drafts"] = delivery.store.pending()
         result["routes"] = {project: sorted(kinds) for project, kinds in delivery.routes.items()}
+    if analytics:
+        result["analytics_failures"] = dict(analytics.failures)
     return _j(result)
+
+
+if analytics:
+    @mcp.tool(annotations=_LOCAL_READ)
+    async def usage(view: str = "overview", days: int = 30, project: str = "", parent: str = "",
+                    memory: str = "all", path: str = "", offset: int = 0, limit: int = 20) -> str:
+        """Usage analytics: overview, notes, library, agents, search or trend. Days in UTC; 0 = all.
+        Filter activity by project, notes by parent or memory (owner/agent/all). Search totals are project-wide.
+        For notes, use exact path or page by offset and limit (1-100). Session metrics available for 1-90 days.
+        """
+        try:
+            data = await anyio.to_thread.run_sync(report, analytics, DB, days, project, parent, memory)
+        except ValueError as exc:
+            return _j({"error": str(exc)})
+        except sqlite3.Error:
+            return _j({"error": "analytics unavailable"})
+        if view == "overview":
+            return _j({k: data[k] for k in ("totals", "library", "search", "from", "through", "failures")})
+        if view == "search":
+            return _j({"summary": data[view], "sources": data["sources"]})
+        if view not in ("notes", "agents", "library", "trend"):
+            return _j({"error": "unknown view"})
+        rows = data[view]
+        if view == "library":
+            return _j(rows)
+        if view == "notes" and path:
+            rows = [r for r in rows if r["path"] == path]
+        start = max(offset, 0)
+        return _j({"count": len(rows), "rows": rows[start:start + max(1, min(100, limit))]})
 
 
 @mcp.tool(annotations=_FORGE_READ)
@@ -222,6 +261,14 @@ async def list_proposals() -> str:
         return _j({"error": "GitHub unavailable; retry the review lookup"})
 
 
+def _analytics_tick():
+    analytics.attempt(analytics.sync, DB, VAULT)
+    analytics.attempt(observer.prune, time.time())
+    analytics.attempt(analytics.maintain, time.time())
+    if delivery:
+        analytics.attempt(analytics.reviews, delivery)
+
+
 def _maintenance() -> None:
     """Reindex and delete finished topic branches. Logs never contain note text."""
     while True:  # the first pass runs at once: it loads the model and embeds what the quick startup sync left
@@ -229,6 +276,8 @@ def _maintenance() -> None:
         try:
             started = time.monotonic()
             result = index.sync(VAULT, DB, include=INCLUDE, embedder=embedder)
+            if analytics:
+                _analytics_tick()
             if result["embedded"]:
                 print(f"embedded {result['embedded']} chunks in {time.monotonic() - started:.0f}s",
                       file=sys.stderr, flush=True)
@@ -289,6 +338,8 @@ def _start_draft_workers() -> None:
 
 def main() -> None:
     index.sync(VAULT, DB, include=INCLUDE)
+    if analytics:
+        _analytics_tick()
     _start_draft_workers()
     mcp.run(transport="stdio")
 
@@ -301,6 +352,8 @@ def main_http() -> None:
     print(f"indexed {result['total']} notes from {INCLUDE or 'whole vault'}; "
           f"writing {'enabled' if proposer else 'disabled'}; semantic {'on' if embedder else 'off'}",
           file=sys.stderr, flush=True)
+    if analytics:
+        analytics.attempt(analytics.sync, DB, VAULT)
     threading.Thread(target=_maintenance, daemon=True).start()
     _start_draft_workers()
     host = os.environ.get("KNOWLEDGE_HOST", "127.0.0.1")
@@ -314,8 +367,14 @@ def main_http() -> None:
     else:
         print("WARNING: auth is off, anyone who reaches the port can read and propose notes",
               file=sys.stderr, flush=True)
+    if analytics and (password := os.environ.get("KNOWLEDGE_DASHBOARD_PASSWORD_FILE")):
+        try:
+            app = Dashboard(app, analytics, DB, auth.load_token(password))
+        except (SystemExit, UnicodeError):
+            analytics.failures["dashboard"] += 1
+            print("analytics dashboard disabled: invalid password file", file=sys.stderr, flush=True)
     config = uvicorn.Config(app, host=host, port=int(os.environ.get("KNOWLEDGE_PORT", "7234")),
-                            log_level="info")
+                            log_level="info", access_log=False)
     anyio.run(uvicorn.Server(config).serve)
 
 

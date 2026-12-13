@@ -37,9 +37,11 @@ services:
       KNOWLEDGE_INCLUDE: 01 Архив
       KNOWLEDGE_SEMANTIC: "on"
       KNOWLEDGE_AUTH: "on"
+      KNOWLEDGE_ANALYTICS: /analytics
     volumes:
       - ./vault:/git:ro
       - knowledge-data:/data
+      - knowledge-analytics:/analytics
     secrets: [knowledge_token]
     networks:
       default: {}
@@ -60,6 +62,7 @@ secrets:
     file: ./secrets/mcp-token
 volumes:
   knowledge-data:
+  knowledge-analytics:
 networks:
   ingress:
     external: true

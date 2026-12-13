@@ -7,6 +7,10 @@ knowledge.ai.cosmdandy.dev {
 		handle /mcp {
 			reverse_proxy knowledge-mcp:7234
 		}
+		@dashboard path / /dashboard.css /dashboard.js /api/usage
+		handle @dashboard {
+			reverse_proxy knowledge-mcp:7234
+		}
 		handle {
 			respond 404
 		}

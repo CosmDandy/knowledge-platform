@@ -13,6 +13,7 @@ async def probe(url: str, token_path: str, text: str) -> None:
         anonymous = await http.get(url)
         if anonymous.status_code != 401:
             raise RuntimeError(f"expected 401 without bearer, got {anonymous.status_code}")
+        http.headers["X-Knowledge-Probe"] = "1"
         http.headers["Authorization"] = "Bearer " + Path(token_path).read_text().strip()
         async with streamable_http_client(url, http_client=http) as streams, ClientSession(*streams) as mcp:
             await mcp.initialize()

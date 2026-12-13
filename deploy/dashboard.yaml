@@ -1,0 +1,8 @@
+services:
+  knowledge:
+    environment:
+      KNOWLEDGE_DASHBOARD_PASSWORD_FILE: /run/secrets/dashboard_password
+    secrets: [dashboard_password]
+secrets:
+  dashboard_password:
+    file: ./secrets/dashboard-password

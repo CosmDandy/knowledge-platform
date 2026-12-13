@@ -12,6 +12,7 @@ Notes written into the vault are in Russian.
 - `knowledge/sections.py` scoped Markdown targets and pilot insertion; `knowledge/drafts.py` durable `/data/drafts.db` queue.
 - `knowledge/delivery.py` the background write path: one commit per frozen batch, topic branch and review through `knowledge/proposals.py` (shared validation and GitHub REST).
 - `knowledge/server.py` MCP over streamable HTTP; background reindex and branch cleanup.
+- `knowledge/observation.py` and `knowledge/analytics.py` collect optional usage events in a separate volume. `knowledge/reports.py` serves both `usage` and the read-only dashboard. See `docs/analytics.md`.
 - `tests/` unittest; `Dockerfile`, `compose.yaml`; `secrets.sops.yaml` (encrypted, never decrypt into a file).
 - `docs/agent-instructions.md` the block agents get; `docs/current-state.md` what was verified about the vault.
 
@@ -32,6 +33,7 @@ Production serves `https://knowledge.ai.cosmdandy.dev/mcp` from dev-lab behind C
 - Created notes carry the tag `agent-memory`; edits never add or change tags. The owner's tags are statuses
   (`0_Набросок`, ...), his own notes stay his.
 - Note format is the owner's template: `created, updated, aliases, parent, links, tags`, then `# Title`.
+- Analytics must not change ranking, block MCP on failure or infer a conversation from a transport session. Never store queries or note contents in analytics or routine logs. Keep dashboard credentials separate from MCP bearer tokens.
 - No credentials in notes or logs. Passwords live in sops; a note says where, not what.
 - Branch names are ASCII only. Commits are conventional (`feat:`, `fix:`, `chore:` ...); gitleaks runs on commit.
 - Test fixtures that look like credentials are built in code (`"token: " + "z" * 12`), not written literally.

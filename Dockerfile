@@ -3,7 +3,7 @@ FROM python:3.13-slim
 WORKDIR /app
 
 # Heavy, rarely changing layers first: dependencies, then the embedding model, then the code.
-RUN pip install --no-cache-dir "mcp>=2" "fastembed>=0.7" "numpy>=2"
+RUN pip install --no-cache-dir "mcp>=2.3,<3" "fastembed>=0.7" "numpy>=2"
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -21,7 +21,7 @@ COPY pyproject.toml ./
 COPY knowledge ./knowledge
 RUN pip install --no-cache-dir --no-deps .
 
-RUN useradd --system --uid 10001 app && mkdir /data && chown app /data
+RUN useradd --system --uid 10001 app && mkdir /data /analytics && chown app /data /analytics
 USER app
 
 # 0.0.0.0 is the container's own interface; the host publishes the port on one address only.

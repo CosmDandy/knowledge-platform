@@ -22,7 +22,8 @@ from .snapshot import review_file_keys
 
 
 class Delivery:
-    def __init__(self, proposer, store, routes):
+    def __init__(self, proposer, store, routes, analytics=None):
+        self.analytics = analytics
         self.p, self.store, self.routes = proposer, store, routes
         # Admissions resolve and stage one consistent view. The worker locks only queue transitions,
         # not GitHub I/O, so a newer section edit can build on a frozen batch during delivery.
@@ -50,8 +51,16 @@ class Delivery:
             raise ProposalError("ambiguous open reviews: " + ", ".join(str(p["number"]) for p in matches))
         return matches[0] if matches else None
 
-    def _text(self, path, ref):
-        data = self.p._call("GET", f"/contents/{quote(path)}?" + urlencode({"ref": ref}))
+    def _text(self, path, ref, *, missing_ok=False):
+        url = f"/contents/{quote(path)}?" + urlencode({"ref": ref})
+        if missing_ok:
+            status, data = self.p.gh.request("GET", url)
+            if status == 404:
+                return None
+            if status != 200:
+                raise ProposalError(f"GitHub GET failed (HTTP {status})")
+        else:
+            data = self.p._call("GET", url)
         if data.get("type") != "file" or data.get("encoding") != "base64":
             raise ProposalError("target must be an existing Markdown file with inline content")
         try:
@@ -414,6 +423,8 @@ class Delivery:
 
     def _finish(self, topic, pr=None):
         with self.lock:
+            if self.analytics:
+                self.analytics.attempt(self.analytics.finished, self.store, topic, pr)
             self.store.finish(topic, pr)
 
     def _next_batch(self, topic):
@@ -426,6 +437,8 @@ class Delivery:
             if due_at is not None and topic not in self.store.due_topics(due_at):
                 return
             batch = self.store.freeze(topic)
+            if batch and self.analytics:
+                self.analytics.attempt(self.analytics.batch, batch["items"], None, True)
         if not batch:
             return
         branch = self.p.prefix + "/" + topic

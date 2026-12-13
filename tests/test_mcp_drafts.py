@@ -27,6 +27,8 @@ def run_fixture():
             return super().request(method, url, body)
 
     index.sync(Path(server.DB).parent, server.DB)
+    if server.analytics:
+        server.analytics.attempt(server.analytics.sync, server.DB, Path(server.DB).parent)
     if server.proposer:
         forge = ReadOnlyGit()
         notes = {PILOT_PATH: PILOT_TEXT, GENERIC_PATH: "# Synthetic\n## Scope\nOriginal.\n"}
@@ -39,9 +41,12 @@ def run_fixture():
 
 
 class WireTests(unittest.TestCase):
-    def run_mcp(self, scenario, *, authorized=True, pilot=False):
+    def run_mcp(self, scenario, *, authorized=True, pilot=False, analytics=False):
         with tempfile.TemporaryDirectory() as tmp:
+            if analytics == "broken":
+                (Path(tmp) / "analytics").touch()
             params = StdioServerParameters(command=sys.executable, args=["-m", "tests.test_mcp_drafts"], env={
+                "KNOWLEDGE_ANALYTICS": str(Path(tmp) / "analytics") if analytics else "",
                 "KNOWLEDGE_DB": str(Path(tmp) / "index.db"), "KNOWLEDGE_SEMANTIC": "off",
                 "KNOWLEDGE_GITHUB_TOKEN": "local-fixture" if authorized else "",
                 "KNOWLEDGE_DRAFT_ROUTES": json.dumps({"code-kvt": {"vm": PILOT_PATH}}) if pilot else "",
@@ -56,7 +61,7 @@ class WireTests(unittest.TestCase):
                         self.assertEqual({t.name for t in tools}, {
                             "search", "read", "related", "status", "resolve_target",
                             "propose_note", "propose_edit", "list_proposals",
-                        })
+                        } | ({"usage"} if analytics else set()))
                         self.assertEqual({t.name for t in tools if t.annotations.read_only_hint is False},
                                          {"propose_note", "propose_edit"})
                         edit = next(t for t in tools if t.name == "propose_edit")
@@ -72,6 +77,29 @@ class WireTests(unittest.TestCase):
             anyio.run(run)
             db = Path(tmp) / "drafts.db"
             return DraftStore(db).pending() if db.exists() else None
+
+    def test_broken_analytics_does_not_break_mcp(self):
+        async def scenario(call):
+            self.assertEqual((await call("search", text="Missing"))["results"], [])
+            self.assertIn("record", (await call("status"))["analytics_failures"])
+            self.assertEqual(await call("usage"), {"error": "analytics unavailable"})
+
+        self.run_mcp(scenario, authorized=False, analytics="broken")
+
+    def test_analytics_on_wire(self):
+        async def scenario(call):
+            r = await call("resolve_target", topic="test", path=GENERIC_PATH, heading="Scope")
+            await call("propose_edit", **r["target"], expected_revision=r["revision"], body="New prose.")
+            await call("search", text="Missing")
+            await call("read", path="Missing.md")
+            data = await call("usage")
+            self.assertEqual(data["failures"], {})
+            self.assertEqual(data["search"]["empty"], 1)
+            self.assertEqual(data["totals"]["reads"], 0)
+            self.assertEqual(data["totals"]["lookups"], 1)
+            self.assertEqual(data["totals"]["drafts"], 1)
+            self.assertEqual(data, await call("usage"))
+        self.run_mcp(scenario, analytics=True)
 
     def test_generic_and_note_with_no_optional_resolver(self):
         async def scenario(call):
