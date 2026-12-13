@@ -1,0 +1,66 @@
+name: knowledge-platform
+services:
+  vault-sync:
+    image: registry.k8s.io/git-sync/git-sync:v4.8.1@sha256:6eabb33faf08810811756f364a8e2ec9a3a2622363352e469f7bef78cc2294f5
+    user: "${SYNC_UID:?}:${SYNC_GID:?}"
+    command:
+      - --add-user
+      - --repo=git@github.com:CosmDandy/knowledge.git
+      - --ref=refs/heads/master
+      - --root=/git
+      - --link=current
+      - --period=1m
+      - --submodules=off
+      - --stale-worktree-timeout=30m
+      - --max-failures=-1
+    volumes:
+      - ./vault:/git
+      - ./secrets/vault-key:/etc/git-secret/ssh:ro
+      - ./secrets/known_hosts:/etc/git-secret/known_hosts:ro
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, git, -C, /git/current, rev-parse, --verify, HEAD]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5m
+  knowledge:
+    image: "${KNOWLEDGE_IMAGE:?}"
+    platform: linux/amd64
+    depends_on:
+      vault-sync:
+        condition: service_healthy
+    environment:
+      KNOWLEDGE_VAULT: /git/current
+      KNOWLEDGE_INCLUDE: 01 Архив
+      KNOWLEDGE_SEMANTIC: "on"
+      KNOWLEDGE_AUTH: "on"
+    volumes:
+      - ./vault:/git:ro
+      - knowledge-data:/data
+    secrets: [knowledge_token]
+    networks:
+      default: {}
+      ingress:
+        aliases: [knowledge-mcp]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 7234), 2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+secrets:
+  knowledge_token:
+    file: ./secrets/mcp-token
+volumes:
+  knowledge-data:
+networks:
+  ingress:
+    external: true
+    name: "${KNOWLEDGE_INGRESS:?}"
